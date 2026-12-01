@@ -53,6 +53,9 @@ ban_bcp38="0"
 ban_icmplimit="25"
 ban_synlimit="10"
 ban_udplimit="100"
+ban_icmpburstlimit="5"
+ban_synburstlimit="5"
+ban_udpburstlimit="5"
 ban_loglimit="100"
 ban_logratelimit="10"
 ban_logburstlimit="5"
@@ -82,7 +85,6 @@ ban_feed=""
 ban_feedin=""
 ban_feedout=""
 ban_feedinout=""
-ban_feedcomplete=""
 ban_feedreset=""
 ban_blockpolicy="drop"
 ban_protov4="0"
@@ -99,6 +101,7 @@ ban_devup=""
 ban_fetchcmd=""
 ban_fetchparm=""
 ban_fetchinsecure=""
+ban_authkey=""
 ban_fetchretry="5"
 ban_rdapparm=""
 ban_etagparm=""
@@ -322,54 +325,48 @@ f_log() {
 # load config
 #
 f_conf() {
-	local rir ccode region country
+	local rir ccode region country option value
 
 	[ "${ban_confload}" = "1" ] && return 0
 
 	config_cb() {
 		option_cb() {
-			local option="${1}" value="${2//\"/\\\"}"
+			local option="${1}"
 
 			case "${option}" in
 			*[!a-zA-Z0-9_]*) ;;
 
 			*)
-				[ -n "${value}" ] && eval "${option}=\"\${value}\""
+				[ -n "${2}" ] && eval "${option}=\"\${2}\""
 				;;
 			esac
 		}
 		list_cb() {
-			local anchor pat append option="${1}" value="${2//\"/\\\"}"
+			local anchor pat option="${1}"
 
 			case "${option}" in
 			*[!a-zA-Z0-9_]*) ;;
 
 			"ban_logterm")
-				case "${value}" in
+				case "${2}" in
 				first:*)
 					anchor="first"
-					pat="${value#first:}"
+					pat="${2#first:}"
 					;;
 				last:*)
 					anchor="last"
-					pat="${value#last:}"
+					pat="${2#last:}"
 					;;
 				*)
 					anchor="last"
-					pat="${value}"
+					pat="${2}"
 					;;
 				esac
-				eval "append=\"\${${option}}\""
-				if [ -n "${append}" ]; then
-					eval "${option}=\"\${append}\\|${pat}\""
-				else
-					eval "${option}=\"${pat}\""
-				fi
+				ban_logterm="${ban_logterm:+${ban_logterm}\\|}${pat}"
 				ban_logterm_map="${ban_logterm_map}${anchor}$(printf '\037')${pat}$(printf '\036')"
 				;;
 			*)
-				eval "append=\"\${${option}}\""
-				eval "${option}=\"\${append}\${value} \""
+				eval "${option}=\"\${${option}}\${2} \""
 				;;
 			esac
 		}
@@ -377,12 +374,27 @@ f_conf() {
 	config_load banip
 	ban_confload="1"
 
+	# set default burst limits for ICMP, SYN and UDP if not set or invalid
+	#
+	for option in ban_icmpburstlimit ban_synburstlimit ban_udpburstlimit; do
+		eval "value=\"\${${option}}\""
+		case "${value}" in
+		"" | 0* | *[!0-9]*)
+			eval "${option}=\"5\""
+			;;
+		esac
+	done
+
+	# set default log daemon
+	#
 	if [ -f "${ban_logreadfile}" ]; then
 		ban_logreadcmd="$(command -v tail)"
 	else
 		ban_logreadcmd="$(command -v logread)"
 	fi
 
+	# derive country codes from region codes
+	#
 	for rir in ${ban_region}; do
 		while read -r ccode region country; do
 			if [ "${rir}" = "${region}" ]; then
@@ -396,6 +408,71 @@ f_conf() {
 			fi
 		done <"${ban_countryfile}"
 	done
+}
+
+# shared awk functions for the IPv4/IPv6 validation
+#
+ban_awkvalid='
+	function valid4(a, n, i, O) {
+		n = split(a, O, ".")
+		if (n != 4) return 0
+		for (i = 1; i <= 4; i++) {
+			if (O[i] !~ /^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$/) return 0
+		}
+		return 1
+	}
+	function valid6(a, dc, l, r, nl, nr, L, R, i) {
+		if (a !~ /^[0-9a-f:]+$/ || a ~ /:::/) return 0
+		dc = gsub(/::/, "&", a)
+		if (dc > 1) return 0
+		if (dc == 0) {
+			if (split(a, L, ":") != 8) return 0
+			for (i = 1; i <= 8; i++) {
+				if (L[i] !~ /^[0-9a-f]{1,4}$/) return 0
+			}
+			return 1
+		}
+		l = substr(a, 1, index(a, "::") - 1)
+		r = substr(a, index(a, "::") + 2)
+		nl = (l == "") ? 0 : split(l, L, ":")
+		nr = (r == "") ? 0 : split(r, R, ":")
+		if (nl + nr > 7) return 0
+		for (i = 1; i <= nl; i++) {
+			if (L[i] !~ /^[0-9a-f]{1,4}$/) return 0
+		}
+		for (i = 1; i <= nr; i++) {
+			if (R[i] !~ /^[0-9a-f]{1,4}$/) return 0
+		}
+		return 1
+	}
+'
+
+# MAC/IPv4 and MAC/IPv6 validation for the local allow- and blocklist,
+# format: 'MAC[/mask] [IP[/mask]] [# comment]', a missing IP defaults to 0.0.0.0/0 or ::/0
+#
+f_chkmac() {
+	local ipv="${1}" file="${2}"
+
+	"${ban_awkcmd}" -v ipv="${ipv}" "${ban_awkvalid}"'
+	{
+		gsub(/\r/, "")
+		sub(/[[:space:]]*#.*$/, "")
+		$0 = $0
+		if (NF < 1 || NF > 2) next
+		mac = tolower($1)
+		if (mac !~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}(\/([0-9]|[1-3][0-9]|4[0-8]))?$/) next
+		if (NF == 1) {
+			ip = (ipv == "4") ? "0.0.0.0/0" : "::/0"
+		} else {
+			ip = (ipv == "4") ? $2 : tolower($2)
+			n = split(ip, C, "/")
+			if (n > 2) next
+			if (n == 2 && (C[2] !~ /^[0-9]+$/ || C[2] + 0 > ((ipv == "4") ? 32 : 128))) next
+			if (ipv == "4" && !valid4(C[1])) next
+			if (ipv == "6" && !valid6(C[1])) next
+		}
+		if (!seen[mac]++) printf "%s . %s, ", mac, ip
+	}' "${file}"
 }
 
 # IPv4/IPv6 validation
@@ -435,7 +512,7 @@ f_chkip() {
 		separator="${4:-[[:space:]]+}"
 		;;
 	esac
-	"${ban_awkcmd}" -v ipv="${ipv}" -v type="${type}" -v pre="${prefix}" -v col1="${col1}" -v col2="${col2}" -F "${separator}" '
+	"${ban_awkcmd}" -v ipv="${ipv}" -v type="${type}" -v pre="${prefix}" -v col1="${col1}" -v col2="${col2}" -F "${separator}" "${ban_awkvalid}"'
 	{
 		# suricata pre-processing
 		if (type == "suricata") {
@@ -512,7 +589,7 @@ f_chkip() {
 			}
 			# IPv6 CIDR
 			if (ipv == "6") {
-				if (base ~ /^[0-9a-f:]+$/ && base ~ /:/) {
+				if (valid6(base)) {
 					if (mask > 128) next
 					if (base == "::1" || base == "::") next
 					if (base ~ /^fe80:/) next
@@ -538,7 +615,7 @@ f_chkip() {
 		}
 		# IPv6 check
 		if (ipv == "6") {
-			if (lowip ~ /^[0-9a-f:]+$/ && lowip ~ /:/) {
+			if (valid6(lowip)) {
 				# reject loopback and unspecified addresses
 				if (lowip == "::1" || lowip == "::") next
 				# reject link-local addresses
@@ -938,6 +1015,45 @@ f_getelements() {
 	[ -s "${file}" ] && printf '%s' "elements={ $("${ban_catcmd}" "${file}" 2>>"${ban_errorlog}") };"
 }
 
+# count the elements of a Set,
+#
+f_setcnt() {
+	local set="${1}"
+
+	"${ban_nftcmd}" list set inet banIP "${set}" 2>>"${ban_errorlog}" |
+		"${ban_awkcmd}" '/elements = \{/{f=1;e++}f{n+=gsub(/,/,"")}f&&/\}/{f=0}END{printf "%d",n+e}'
+}
+
+# list the Set elements with packet hits
+#
+f_sethits() {
+	local set="${1}"
+
+	"${ban_nftcmd}" list set inet banIP "${set}" 2>>"${ban_errorlog}" |
+		"${ban_awkcmd}" '
+		function js(v, a) {
+			if (index(v, "-")) { split(v, a, "-"); return "{ \"range\": [ \"" a[1] "\", \"" a[2] "\" ] }" }
+			if (index(v, "/")) { split(v, a, "/"); return "{ \"prefix\": { \"addr\": \"" a[1] "\", \"len\": " a[2] " } }" }
+			return "\"" v "\""
+		}
+		/elements = \{/ { f = 1; sub(/.*elements = \{/, "") }
+		f {
+			e = sub(/\}.*/, "")
+			n = split($0, item, ",")
+			for (i = 1; i <= n; i++) {
+				m = split(item[i], w, " ")
+				pk = 0
+				for (j = 2; j < m; j++) if (w[j] == "packets") { pk = w[j + 1]; break }
+				if (pk + 0 <= 0) continue
+				if (w[2] == ".") val = "{ \"concat\": [ \"" w[1] "\", " js(w[3]) " ] }"
+				else if (index(w[1], "-") || index(w[1], "/")) val = js(w[1])
+				else val = w[1]
+				print pk "\t" val
+			}
+			if (e) f = 0
+		}'
+}
+
 # resolve the chain direction of a feed,
 # an explicitly configured direction always wins over the feed default
 #
@@ -1001,7 +1117,7 @@ f_skipfeed() {
 	return 0
 }
 
-# build a country/asn feed url from a template
+# build a feed url from a template (country, asn, authkey)
 #
 f_feedurl() {
 	local url="${1}" key="${2}" value="${3}"
@@ -1014,6 +1130,7 @@ f_feedurl() {
 		case "${key}" in
 		"country") printf '%s%s-aggregated.zone' "${url}" "${value}" ;;
 		"asn") printf '%sAS%s' "${url}" "${value}" ;;
+		*) printf '%s' "${url}" ;;
 		esac
 		;;
 	esac
@@ -1093,17 +1210,26 @@ f_etag() {
 # load file in nftset
 #
 f_nftload() {
-	local cnt="1" max_cnt="${ban_nftretry:-"3"}" load_rc="4" file="${1}" errmsg="${2}"
+	local cnt="1" max_cnt="${ban_nftretry:-"3"}" load_rc="4" nft_err file="${1}" errmsg="${2}"
 
 	while [ "${load_rc}" != "0" ]; do
-		"${ban_nftcmd}" -f "${file}" >/dev/null 2>&1
+		nft_err="$("${ban_nftcmd}" -f "${file}" 2>&1 >/dev/null)"
 		load_rc="${?}"
 		if [ "${load_rc}" = "0" ]; then
 			break
-		elif [ "${cnt}" = "${max_cnt}" ]; then
+		fi
+
+		# a syntax or element error can't be solved by a retry
+		#
+		case "${nft_err}" in
+		*"syntax error"* | *"Could not resolve"*)
+			cnt="${max_cnt}"
+			;;
+		esac
+		if [ "${cnt}" -ge "${max_cnt}" ]; then
 			[ ! -d "${ban_errordir}" ] && f_mkdir "${ban_errordir}"
 			"${ban_catcmd}" "${file}" 2>>"${ban_errorlog}" >"${ban_errordir}/err.${file##*/}"
-			f_log "info" "${errmsg}"
+			f_log "info" "${errmsg} (${nft_err%%[[:cntrl:]]*})"
 			break
 		fi
 		cnt="$((cnt + 1))"
@@ -1219,24 +1345,24 @@ f_nftinit() {
 		#
 		if [ "${ban_icmplimit}" -gt "0" ]; then
 			[ "${ban_logprerouting}" = "1" ] &&
-				printf '%s\n' "add rule inet banIP pre-routing meta nfproto . meta l4proto { ipv4 . icmp , ipv6 . icmpv6 } limit rate over ${ban_icmplimit}/second ${log_icmp}"
-			printf '%s\n' "add rule inet banIP pre-routing meta nfproto . meta l4proto { ipv4 . icmp , ipv6 . icmpv6 } limit rate over ${ban_icmplimit}/second counter name cnt_icmpflood drop"
+				printf '%s\n' "add rule inet banIP pre-routing meta nfproto . meta l4proto { ipv4 . icmp , ipv6 . icmpv6 } limit rate over ${ban_icmplimit}/second burst ${ban_icmpburstlimit} packets ${log_icmp}"
+			printf '%s\n' "add rule inet banIP pre-routing meta nfproto . meta l4proto { ipv4 . icmp , ipv6 . icmpv6 } limit rate over ${ban_icmplimit}/second burst ${ban_icmpburstlimit} packets counter name cnt_icmpflood drop"
 		fi
 
 		# UDP Flood
 		#
 		if [ "${ban_udplimit}" -gt "0" ]; then
 			[ "${ban_logprerouting}" = "1" ] &&
-				printf '%s\n' "add rule inet banIP pre-routing meta l4proto udp ct state new limit rate over ${ban_udplimit}/second ${log_udp}"
-			printf '%s\n' "add rule inet banIP pre-routing meta l4proto udp ct state new limit rate over ${ban_udplimit}/second counter name cnt_udpflood drop"
+				printf '%s\n' "add rule inet banIP pre-routing meta l4proto udp ct state new limit rate over ${ban_udplimit}/second burst ${ban_udpburstlimit} packets ${log_udp}"
+			printf '%s\n' "add rule inet banIP pre-routing meta l4proto udp ct state new limit rate over ${ban_udplimit}/second burst ${ban_udpburstlimit} packets counter name cnt_udpflood drop"
 		fi
 
 		# SYN Flood
 		#
 		if [ "${ban_synlimit}" -gt "0" ]; then
 			[ "${ban_logprerouting}" = "1" ] &&
-				printf '%s\n' "add rule inet banIP pre-routing tcp flags & (fin|syn|rst|ack) == syn limit rate over ${ban_synlimit}/second ${log_syn}"
-			printf '%s\n' "add rule inet banIP pre-routing tcp flags & (fin|syn|rst|ack) == syn limit rate over ${ban_synlimit}/second counter name cnt_synflood drop"
+				printf '%s\n' "add rule inet banIP pre-routing tcp flags & (fin|syn|rst|ack) == syn limit rate over ${ban_synlimit}/second burst ${ban_synburstlimit} packets ${log_syn}"
+			printf '%s\n' "add rule inet banIP pre-routing tcp flags & (fin|syn|rst|ack) == syn limit rate over ${ban_synlimit}/second burst ${ban_synburstlimit} packets counter name cnt_synflood drop"
 		fi
 
 		# TCP Invalid
@@ -1307,7 +1433,7 @@ f_nftinit() {
 	feed_rc="${?}"
 	[ "${feed_rc}" = "0" ] && f_log "info" "initialize banIP nftables namespace"
 
-	f_log "debug" "f_nftinit ::: wan_dev: ${wan_dev}, vlan_allow: ${vlan_allow:-"-"}, vlan_block: ${vlan_block:-"-"}, allowed_dports: ${allow_dport:-"-"}, priority: ${ban_nftpriority}, policy: ${ban_nftpolicy}, icmp_limit: ${ban_icmplimit}, syn_limit: ${ban_synlimit}, udp_limit: ${ban_udplimit}, loglevel: ${ban_nftloglevel}, rc: ${feed_rc:-"-"}"
+	f_log "debug" "f_nftinit ::: wan_dev: ${wan_dev}, vlan_allow: ${vlan_allow:-"-"}, vlan_block: ${vlan_block:-"-"}, allowed_dports: ${allow_dport:-"-"}, priority: ${ban_nftpriority}, policy: ${ban_nftpolicy}, icmp_limit: ${ban_icmplimit}/${ban_icmpburstlimit}, syn_limit: ${ban_synlimit}/${ban_synburstlimit}, udp_limit: ${ban_udplimit}/${ban_udpburstlimit}, loglevel: ${ban_nftloglevel}, rc: ${feed_rc:-"-"}"
 	: >"${file}"
 	return "${feed_rc}"
 }
@@ -1316,7 +1442,7 @@ f_nftinit() {
 #
 f_down() {
 	local log_inbound log_outbound start_ts end_ts tmp_raw tmp_load tmp_file split_file chain_json handles handle etag_rc etag_cnt nft_cnt nft_setcnt tmp_allow feed_name
-	local expr cnt_set cnt_dl restore_rc feed_direction feed_policy feed_rc feed_comp feed_complete feed_target feed_dport chain flag tmp_flush tmp_nft
+	local expr cnt_set cnt_dl restore_rc feed_direction feed_policy feed_rc feed_comp feed_target feed_dport chain flag tmp_flush tmp_nft dedup_key dedup_file
 	local tmp_split tmp_proto tmp_port asn country feed="${1}" feed_ipv="${2}" feed_url="${3}" feed_rule="${4}" feed_chain="${5}" feed_flag="${6}"
 
 	# get feed start timestamp and prepare temporary file names based on feed name and type
@@ -1350,20 +1476,12 @@ f_down() {
 		feed_target="drop"
 	fi
 
-	# set nft counter flag
+	# set nft counter flags
 	#
+	nft_cnt="counter"
 	if [ "${ban_nftcount}" = "1" ]; then
-		nft_cnt="counter"
 		nft_setcnt="; counter"
 	fi
-
-	# set feed complete flag
-	#
-	case " ${ban_feedcomplete} " in
-	*" ${feed%%.*} "*)
-		feed_complete="true"
-		;;
-	esac
 
 	# set feed direction
 	#
@@ -1565,12 +1683,12 @@ f_down() {
 			[ -s "${tmp_flush}" ] && "${ban_catcmd}" "${tmp_flush}"
 			case "${feed_ipv}" in
 			"4MAC")
-				"${ban_awkcmd}" '{gsub(/\r/,"")}/^([0-9A-f]{2}:){5}[0-9A-f]{2}(\/([0-9]|[1-3][0-9]|4[0-8]))?([[:space:]]+([1-9][0-9]?[0-9]?\.){1}([0-9]{1,3}\.){2}(1?[0-9][0-9]?|2[0-4][0-9]|25[0-5])(\/(1?[0-9]|2?[0-9]|3?[0-2]))?([[:space:]]+#.*$|[[:space:]]*$)|[[:space:]]+#.*$|$)/{if(!$2||$2~/#/)$2="0.0.0.0/0";if(!seen[$1]++)printf "%s . %s, ",tolower($1),$2}' "${tmp_allow}" >"${tmp_file}"
+				f_chkmac "4" "${tmp_allow}" >"${tmp_file}"
 				printf '%s\n' "add set inet banIP ${feed} { type ether_addr . ipv4_addr; flags interval; auto-merge; policy ${ban_nftpolicy}${nft_setcnt}; $(f_getelements "${tmp_file}") }"
 				[ -z "${feed_direction##*outbound*}" ] && printf '%s\n' "add rule inet banIP _outbound ether saddr . ip saddr @${feed} ${nft_cnt} accept"
 				;;
 			"6MAC")
-				"${ban_awkcmd}" '{gsub(/\r/,"")}/^([0-9A-f]{2}:){5}[0-9A-f]{2}(\/([0-9]|[1-3][0-9]|4[0-8]))?([[:space:]]+([0-9A-f]{0,4}:){1,7}[0-9A-f]{0,4}:?(\/(1?[0-2][0-8]|[0-9][0-9]))?([[:space:]]+#.*$|[[:space:]]*$)|[[:space:]]+#.*$|$)/{if(!$2||$2~/#/)$2="::/0";if(!seen[$1]++)printf "%s . %s, ",tolower($1),$2}' "${tmp_allow}" >"${tmp_file}"
+				f_chkmac "6" "${tmp_allow}" >"${tmp_file}"
 				printf '%s\n' "add set inet banIP ${feed} { type ether_addr . ipv6_addr; flags interval; auto-merge; policy ${ban_nftpolicy}${nft_setcnt}; $(f_getelements "${tmp_file}") }"
 				[ -z "${feed_direction##*outbound*}" ] && printf '%s\n' "add rule inet banIP _outbound ether saddr . ip6 saddr @${feed} ${nft_cnt} accept"
 				;;
@@ -1632,7 +1750,7 @@ f_down() {
 			[ -s "${tmp_flush}" ] && "${ban_catcmd}" "${tmp_flush}"
 			case "${feed_ipv}" in
 			"4MAC")
-				"${ban_awkcmd}" '{gsub(/\r/,"")}/^([0-9A-f]{2}:){5}[0-9A-f]{2}(\/([0-9]|[1-3][0-9]|4[0-8]))?([[:space:]]+([1-9][0-9]?[0-9]?\.){1}([0-9]{1,3}\.){2}(1?[0-9][0-9]?|2[0-4][0-9]|25[0-5])(\/(1?[0-9]|2?[0-9]|3?[0-2]))?([[:space:]]+#.*$|[[:space:]]*$)|[[:space:]]+#.*$|$)/{if(!$2||$2~/#/)$2="0.0.0.0/0";if(!seen[$1]++)printf "%s . %s, ",tolower($1),$2}' "${ban_blocklist}" >"${tmp_file}"
+				f_chkmac "4" "${ban_blocklist}" >"${tmp_file}"
 				printf '%s\n' "add set inet banIP ${feed} { type ether_addr . ipv4_addr; flags interval; auto-merge; policy ${ban_nftpolicy}${nft_setcnt}; $(f_getelements "${tmp_file}") }"
 				if [ -z "${feed_direction##*outbound*}" ]; then
 					if [ "${ban_logoutbound}" = "1" ]; then
@@ -1642,7 +1760,7 @@ f_down() {
 				fi
 				;;
 			"6MAC")
-				"${ban_awkcmd}" '{gsub(/\r/,"")}/^([0-9A-f]{2}:){5}[0-9A-f]{2}(\/([0-9]|[1-3][0-9]|4[0-8]))?([[:space:]]+([0-9A-f]{0,4}:){1,7}[0-9A-f]{0,4}:?(\/(1?[0-2][0-8]|[0-9][0-9]))?([[:space:]]+#.*$|[[:space:]]*$)|[[:space:]]+#.*$|$)/{if(!$2||$2~/#/)$2="::/0";if(!seen[$1]++)printf "%s . %s, ",tolower($1),$2}' "${ban_blocklist}" >"${tmp_file}"
+				f_chkmac "6" "${ban_blocklist}" >"${tmp_file}"
 				printf '%s\n' "add set inet banIP ${feed} { type ether_addr . ipv6_addr; flags interval; auto-merge; policy ${ban_nftpolicy}${nft_setcnt}; $(f_getelements "${tmp_file}") }"
 				if [ -z "${feed_direction##*outbound*}" ]; then
 					if [ "${ban_logoutbound}" = "1" ]; then
@@ -1781,13 +1899,16 @@ f_down() {
 	#
 	if [ "${feed_rc}" = "0" ] && [ ! -s "${tmp_nft}" ]; then
 
-		# deduplicate Sets
+		# deduplicate Sets, only across feeds with the same direction and port limitation
 		#
-		if [ "${ban_deduplicate}" = "1" ] && [ "${feed_url}" != "local" ] && [ -z "${feed_complete}" ]; then
+		if [ "${ban_deduplicate}" = "1" ] && [ "${feed_url}" != "local" ]; then
+			dedup_key="${feed_policy}${feed_dport:+".${feed_dport//[^[:alnum:]-]/_}"}"
+			dedup_file="${ban_tmpfile}.deduplicate.${dedup_key}"
 			f_chkip ${feed_ipv} ${feed_rule} <"${tmp_load}" >"${tmp_raw}"
 			{
 				"${ban_flockcmd}" -x 8
-				"${ban_awkcmd}" 'NR==FNR{member[$0];next}!($0 in member)' "${ban_tmpfile}.deduplicate" "${tmp_raw}" 2>>"${ban_errorlog}" | tee -a "${ban_tmpfile}.deduplicate" >"${tmp_split}"
+				[ ! -f "${dedup_file}" ] && printf '\n' >"${dedup_file}"
+				"${ban_awkcmd}" 'NR==FNR{member[$0];next}!($0 in member)' "${dedup_file}" "${tmp_raw}" 2>>"${ban_errorlog}" >"${tmp_split}"
 				feed_rc="${?}"
 			} 8>"${ban_deduplock}"
 		else
@@ -1868,7 +1989,6 @@ f_down() {
 			cnt_dl="$("${ban_awkcmd}" 'END{printf "%d",NR}' "${ban_blocklist}" 2>>"${ban_errorlog}")"
 		else
 			cnt_dl="$("${ban_awkcmd}" 'END{printf "%d",NR}' "${tmp_split}" 2>>"${ban_errorlog}")"
-			: >"${tmp_split}"
 		fi
 		if [ "${cnt_dl:-"0"}" -gt "0" ] || [ "${feed%%.*}" = "allowlist" ] || [ "${feed%%.*}" = "blocklist" ]; then
 
@@ -1893,21 +2013,30 @@ f_down() {
 					fi
 				done
 
+				# add the loaded IPs to the deduplication file, only after a successful load
+				#
+				if [ "${feed_rc}" = "0" ] && [ -n "${dedup_file}" ]; then
+					{
+						"${ban_flockcmd}" -x 8
+						"${ban_catcmd}" "${tmp_split}" >>"${dedup_file}"
+					} 8>"${ban_deduplock}"
+				fi
+
 				# element count for the debug log only, a full Set listing is expensive with large Sets
 				#
 				if [ "${ban_debug}" = "1" ]; then
-					cnt_set="$("${ban_nftcmd}" -j list set inet banIP "${feed}" 2>/dev/null | "${ban_jsoncmd}" -qe '@.nftables[*].set.elem[*]' | "${ban_wccmd}" -l 2>/dev/null)"
+					cnt_set="$(f_setcnt "${feed}")"
 				fi
 			fi
 		else
 			f_log "info" "skip empty feed '${feed}'"
 		fi
 	fi
-	: >"${tmp_nft}"
+	: >"${tmp_nft}" >"${tmp_split}"
 	read -r end_ts _ <"/proc/uptime"
 	end_ts="${end_ts%%.*}"
 
-	f_log "debug" "f_down    ::: feed: ${feed}, policy: ${feed_policy}, complete: ${feed_complete:-"-"}, cnt_dl: ${cnt_dl:-"-"}, cnt_set: ${cnt_set:-"-"}, split_size: ${ban_splitsize:-"-"}, time: $((end_ts - start_ts)), rc: ${feed_rc:-"-"}"
+	f_log "debug" "f_down    ::: feed: ${feed}, policy: ${feed_policy}, dedup: ${dedup_key:-"-"}, cnt_dl: ${cnt_dl:-"-"}, cnt_set: ${cnt_set:-"-"}, split_size: ${ban_splitsize:-"-"}, time: $((end_ts - start_ts)), rc: ${feed_rc:-"-"}"
 }
 
 # backup feeds
@@ -2069,7 +2198,7 @@ f_genstatus() {
 		table="$("${ban_nftcmd}" -tj list table inet banIP 2>>"${ban_errorlog}")"
 		table_sets="$(printf '%s' "${table}" | "${ban_jsoncmd}" -qe '@.nftables[@.set.family="inet"].set.name')"
 		for object in ${table_sets}; do
-			element_cnt="$((element_cnt + $("${ban_nftcmd}" -j list set inet banIP "${object}" 2>>"${ban_errorlog}" | "${ban_jsoncmd}" -qe '@.nftables[*].set.elem[*]' | "${ban_wccmd}" -l 2>>"${ban_errorlog}")))"
+			element_cnt="$((element_cnt + $(f_setcnt "${object}")))"
 		done
 		chain_cnt="$(printf '%s' "${table}" | "${ban_jsoncmd}" -qe '@.nftables[*].chain.name' | "${ban_wccmd}" -l 2>>"${ban_errorlog}")"
 		set_cnt="$(printf '%s' "${table}" | "${ban_jsoncmd}" -qe '@.nftables[*].set.name' | "${ban_wccmd}" -l 2>>"${ban_errorlog}")"
@@ -2144,7 +2273,7 @@ f_genstatus() {
 		json_add_string "${object}" "${object}"
 	done
 	json_close_array
-	json_add_string "nft_info" "ver: ${nft_ver:-"-"}, priority: ${ban_nftpriority}, policy: ${ban_nftpolicy}, loglevel: ${ban_nftloglevel}, expiry: ${ban_nftexpiry:-"-"}, limit (icmp/syn/udp): ${ban_icmplimit}/${ban_synlimit}/${ban_udplimit}, loglimit (rate/burst): ${ban_logratelimit}/${ban_logburstlimit}"
+	json_add_string "nft_info" "ver: ${nft_ver:-"-"}, priority: ${ban_nftpriority}, policy: ${ban_nftpolicy}, loglevel: ${ban_nftloglevel}, expiry: ${ban_nftexpiry:-"-"}, limit (icmp/syn/udp): ${ban_icmplimit}/${ban_synlimit}/${ban_udplimit}, burst (icmp/syn/udp): ${ban_icmpburstlimit}/${ban_synburstlimit}/${ban_udpburstlimit}, loglimit (rate/burst): ${ban_logratelimit}/${ban_logburstlimit}"
 	json_add_string "run_info" "base: ${ban_basedir}, backup: ${ban_backupdir}, report: ${ban_reportdir}, error: ${ban_errordir}"
 	json_add_string "run_flags" "auto: ${s_auto}, proto (4/6): ${s_v4}/${s_v6}, bcp38: ${s_bcp}, log (pre/in/out): ${s_lpre}/${s_lin}/${s_lout}, count: ${s_cnt}, dedup: ${s_dedup}, split: ${s_split}, custom feed: ${s_cf}, allowed only: ${s_allow}, debug: ${s_dbg}"
 	json_add_string "last_run" "${runtime:-"-"}"
@@ -2296,7 +2425,7 @@ f_lookup() {
 f_report() {
 	local report_jsn report_txt tmp_val table_json item sep table_sets set_cnt set_inbound set_outbound set_cntinbound set_cntoutbound set_proto set_dport set_details
 	local cnt ip expr detail jsnval timestamp autoadd_allow autoadd_block sum_sets sum_setinbound sum_setoutbound sum_cntelements sum_cntinbound sum_cntoutbound
-	local jsn table_jsn set_jsn map_jsn map_ts map_lookup geo_ts geo_now geo_skip chunk_no chunk_skip rsp_no chain set_elements uplink_ip sum_setelements sum_synflood sum_udpflood sum_icmpflood sum_ctinvalid sum_tcpinvalid sum_setports sum_bcp38 output="${1}"
+	local jsn table_jsn map_jsn map_ts map_lookup geo_ts geo_now geo_skip chunk_no chunk_skip rsp_no chain set_elements uplink_ip sum_setelements sum_synflood sum_udpflood sum_icmpflood sum_ctinvalid sum_tcpinvalid sum_setports sum_bcp38 output="${1}"
 
 	f_conf
 	f_mkdir "${ban_reportdir}"
@@ -2342,9 +2471,7 @@ f_report() {
 		cnt="1"
 		for item in ${table_sets}; do
 			(
-				set_jsn="${ban_rundir}/report.set.jsn.${item}"
-				"${ban_nftcmd}" -j list set inet banIP "${item}" 2>>"${ban_errorlog}" >"${set_jsn}"
-				set_cnt="$("${ban_jsoncmd}" -i "${set_jsn}" -qe '@.nftables[*].set.elem[*]' | "${ban_wccmd}" -l 2>>"${ban_errorlog}")"
+				set_cnt="$(f_setcnt "${item}")"
 				set_cntinbound=""
 				set_cntoutbound=""
 				set_inbound=""
@@ -2378,9 +2505,7 @@ f_report() {
 					set_dport="${set_proto}: $(f_trim "${set_dport}")"
 				fi
 				if [ "${ban_nftcount}" = "1" ]; then
-					"${ban_jsoncmd}" -i "${set_jsn}" -qe '@.nftables[*].set.elem[*][@.counter.packets>0].counter.packets' >"${set_jsn}.cnt"
-					"${ban_jsoncmd}" -i "${set_jsn}" -qe '@.nftables[*].set.elem[*][@.counter.packets>0].val' >"${set_jsn}.val"
-					set_elements="$("${ban_awkcmd}" 'NR==FNR{p[FNR]=$0;next}{print p[FNR]"\t"$0}' "${set_jsn}.cnt" "${set_jsn}.val" |
+					set_elements="$(f_sethits "${item}" |
 						"${ban_sortcmd}" -k1,1nr ${ban_srtopts} |
 						"${ban_awkcmd}" -F '\t' 'NR<=50{split($2,a,/[ ,]/);ORS=" ";if(a[2]=="\"range\":"||a[2]=="\"concat\":")printf"%s, ",a[4];else if(a[2]=="\"prefix\":")printf"%s, ",a[5];else printf"\"%s\", ",a[1]}')"
 				fi
@@ -2404,7 +2529,6 @@ f_report() {
 					\"port\": \"${set_dport:-"-"}\", \
 					\"set_elements\": [ ${set_elements%%??} ] \
 				}" >"${report_jsn}.${item}"
-				"${ban_rmcmd}" -f "${set_jsn}"*
 			) &
 			[ "${cnt}" -ge "${ban_cores}" ] && wait -n
 			cnt="$((cnt + 1))"
@@ -2919,7 +3043,7 @@ f_monitor() {
 
 		# determine nft timeout expression and cache interval
 		#
-		if printf '%s' "${ban_nftexpiry}" | grep -qE '^([1-9][0-9]*(ms|s|m|h|d))+$'; then
+		if printf '%s' "${ban_nftexpiry}" | "${ban_grepcmd}" -qE '^([1-9][0-9]*(ms|s|m|h|d))+$'; then
 			nft_expiry="timeout ${ban_nftexpiry}"
 			cache_interval="$(printf '%s' "${ban_nftexpiry}" | "${ban_awkcmd}" '{
 				s = 0
@@ -2980,13 +3104,27 @@ f_monitor() {
 				"${ban_logreadcmd}" -fe "${ban_logterm}" 2>/dev/null
 				;;
 			esac
-		} | ban_logterm_map="${ban_logterm_map}" "${ban_awkcmd}" -v threshold="${ban_logcount}" -v limit=5000 '
-			function pick_ip(s, mode, m, res) {
+		} | ban_logterm_map="${ban_logterm_map}" "${ban_awkcmd}" -v threshold="${ban_logcount}" -v limit=5000 "${ban_awkvalid}"'
+			function valid_ip(c) {
+				return (c ~ /\./) ? valid4(c) : valid6(tolower(c))
+			}
+			function pick_ip(s, mode, m, res, c, pre, post, last) {
 				res = ""
+				last = " "
 				while (match(s, /([0-9]{1,3}\.){3}[0-9]{1,3}|([A-Fa-f0-9]{0,4}:){2,7}[A-Fa-f0-9]{0,4}/, m)) {
-					res = m[0]
-					if (mode == "first") break
+					c = m[0]
+					pre = (RSTART > 1) ? substr(s, RSTART - 1, 1) : last
+					last = substr(c, length(c), 1)
+					post = substr(s, RSTART + RLENGTH, 2)
 					s = substr(s, RSTART + RLENGTH)
+					if (c ~ /^:[^:]/) {
+						c = substr(c, 2)
+						pre = ":"
+					}
+					if (c ~ /[^:]:$/) c = substr(c, 1, length(c) - 1)
+					if (pre ~ /[A-Za-z0-9_]/ || post ~ /^[A-Za-z0-9_]/ || (c ~ /\./ && post ~ /^\.[0-9]/) || !valid_ip(c)) continue
+					res = c
+					if (mode == "first") break
 				}
 				return res
 			}
@@ -3008,7 +3146,8 @@ f_monitor() {
 			}
 			{
 				pos = all_last ? "last" : anchor_for($0)
-				$0 = gensub(/(([0-9]{1,3}\.){3}[0-9]{1,3}):[0-9]+/, "\\1", "g", $0)
+				$0 = gensub(/(^|[^A-Fa-f0-9:])::[Ff]{4}:(([0-9]{1,3}\.){3}[0-9]{1,3})/, "\\1\\2", "g", $0)
+				$0 = gensub(/\[AF_INET6?\]([^ ]+):[0-9]+/, " \\1", "g", $0)
 				sub(/\]:[0-9]+/, "]", $0)
 				gsub(/[<>[\]]/, "", $0)
 				ip = ""
@@ -3020,8 +3159,7 @@ f_monitor() {
 						proto = ".v4"
 					}
 				} else if (cand ~ /:/) {
-					sub(/%.*/, "", cand)
-					if (cand !~ /^[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}$/ && cand !~ /^([A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2}$/) {
+					if (cand !~ /^[0:]*(:0*1)?$/) {
 						ip = cand
 						proto = ".v6"
 					}
